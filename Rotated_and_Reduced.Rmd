@@ -1,0 +1,1065 @@
+---
+title: "Rotated and Reduced: Reproduction of Eigenfaces as Face Recognition for Macaques"
+author: "Kajetan Siwek"
+date: "2026-12-14"
+output:
+  html_document:
+    code_folding: hide
+    code_download: true
+    self_contained: true
+    theme: paper
+    toc: true
+    toc_float:
+      collapsed: true
+    toc_depth: 3
+bibliography: references.bib
+link-citations: true
+csl: apa.csl
+nocite: '@*'
+editor_options: 
+  chunk_output_type: console
+---
+
+<style>
+
+.main-container {
+  max-width: 1500px !important;
+  width: 95% !important;
+}
+
+body, td {
+   font-size: 16px;
+}
+code.r{
+  font-size: 14px;
+}
+pre {
+  font-size: 14px
+}
+
+refs .csl-entry {
+    margin-bottom: 1em;
+    padding-bottom: 0.3em;
+    line-height: 1.5;
+}
+
+div.figure, figure {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+  margin-top: 1.5em;
+  margin-bottom: 1.5em;
+}
+
+p.caption, figcaption {
+  color: #777777;
+  font-size: 16px;
+  font-style: normal;
+  text-align: left;
+  width: 100%;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  margin: 0;
+}
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(DiagrammeR)
+library(dplyr)
+library(knitr)
+
+seed <- 17
+```
+
+Completed as part of the Unsupervised Learning [2400-DS1UL] course requirements for the Data Science and Business Analytics programme (Faculty of Economic Sciences, University of Warsaw). The paper is primarily based on course materials, supported by additional external sources.
+
+
+
+# Introduction
+
+This project focuses on the use of PCA (a dimension reduction method) for a simple face recognition algorithm with the use of so-called Eigenfaces [@139758]. This algorithm will be translated into an R script using the ORL database of faces [@samaria1994] as a baseline to present how it works and what the expected results are. Next, the Eigenface method is extended onto animal--more precisely, macaque faces [@Witham2018] to see if it works as well for animal faces as it does for human ones.
+
+The main goal of this project is to examine how well dimension reduction via PCA preserves identity information in a face recognition task. Before conducting the experiment, the analysis is guided by the following research question and hypothesis:
+
+> _Q1: Can PCA and Eigenfaces be extended from human face recognition to animal face recognition using macaque faces?_
+
+> H1: The PCA and Eigenface method will achieve similar accuracy on the animal face recognition task as it does on the human faces baseline.
+
+## Transparency Clause on the Use of Generative AI
+
+I declare that during the completion of this project, generative artificial intelligence (GenAI) was used. Each output from GenAI was evaluated and corrected by me before being applied to the project. The model used was Google Gemini 4 Hydrogen Thinking (December 2026 version), accessed via Google Workspace for Education under an institutional licence for students at the University of Warsaw. GenAI was utilised within the following scope:
+
+- *Code*: In the `plotFace` function, GenAI was used to define the key for selecting a subject based on its identifier. It also assisted in generating the diagrams shown in Figures 1 and 3.
+
+- *General language revision*: In the final stage of working on the project, I used GenAI for technical proofreading and to catch any possible typos, grammatical errors, or awkward phrasing.
+
+# Data Overview
+
+## ORL
+
+To establish a baseline pipeline for the Eigenface algorithm, this project uses the ORL Database of Faces [@samaria1994]. The dataset consists of greyscale facial images stored in a hierarchical directory structure under `orl_faces`, organised by subject:
+
+- Each `{subject}` (from `1` to `40`, inclusive) has a dedicated subfolder named `s{subject}`.
+- Within each subfolder, there are 10 `.pgm` images of that subject, yielding a total of 400 observations (40 subjects × 10 images).
+
+```{r ORL tree, fig.height=4, fig.width=8, fig.cap="**Figure 1**. Directory structure of the ORL database.", fig.align='center'}
+grViz("
+digraph ORL_file_tree {
+  graph [rankdir = TB, fontname = 'Helvetica', nodesep = 0.4, ranksep = 0.5]
+  node [shape = box, style = 'rounded,filled', fontname = 'Helvetica', fontsize = 11, color = '#4A5568']
+  edge [color = '#718096', arrowsize = 0.7]
+
+  root [label = 'orl_faces/', shape = folder, fillcolor = '#EBF8FF']
+
+  s1   [label = 's1/',  shape = folder, fillcolor = '#E6FFFA']
+  s2   [label = 's2/',  shape = folder, fillcolor = '#E6FFFA']
+  dots [label = '...',  shape = plaintext, style = '']
+  s40  [label = 's40/', shape = folder, fillcolor = '#E6FFFA']
+
+  s1_p1 [label = '1.pgm', fillcolor = '#F7FAFC']
+  s1_p2 [label = '2.pgm', fillcolor = '#F7FAFC']
+  s1_pd [label = '...',   shape = plaintext, style = '']
+
+  s2_p1 [label = '1.pgm', fillcolor = '#F7FAFC']
+  s2_p2 [label = '2.pgm', fillcolor = '#F7FAFC']
+  s2_pd [label = '...',   shape = plaintext, style = '']
+
+  s40_p1 [label = '1.pgm', fillcolor = '#F7FAFC']
+  s40_pd [label = '...',   shape = plaintext, style = '']
+
+  root -> {s1 s2 dots s40}
+  s1   -> {s1_p1 s1_p2 s1_pd}
+  s2   -> {s2_p1 s2_p2 s2_pd}
+  s40  -> {s40_p1 s40_pd}
+}
+")
+```
+
+In the code chunk below, we traverse the file tree to collect all image paths, read each image's greyscale pixel matrix, and flatten it into a single row vector so that every row corresponds to one face image and every column represents one pixel feature. Because `list.files()` sorts file paths lexicographically (placing `s10` before `s2`), we parse the subject and picture identifiers from the file paths as integers and sort the resulting data frame numerically for consistent indexing.
+
+
+
+```{r, load ORL, class.source='fold-show'}
+# construct ORL Faces data.frame
+dir <- "data/orl_faces"
+
+# using list.files we go through get every subject and picture and save the path
+# we expect 400 paths
+path_ORL <- list.files(path = dir,
+                    pattern = "\\.pgm$",
+                    recursive = TRUE,
+                    full.names = TRUE)
+
+# list where [[1]] is the picutre 1 of subject 1 etc.
+pix_ORL <- lapply(path_ORL, \(x) {as.vector(pixmap::read.pnm(x)@grey)})
+dim_ORL <- dim(pixmap::read.pnm(path_ORL[1])@grey)
+
+# make into matrix
+pix_ORL <- do.call(rbind, pix_ORL)
+
+ORL <- data.frame(
+  subject = as.integer(sub("^s", "", basename(dirname(path_ORL)))), # based on path get subject no
+  picture = as.integer(sub("\\.pgm$", "", basename(path_ORL))), # based on path get picture no for given subject
+  pix_ORL)
+
+rownames(ORL) <- paste0("s", ORL$subject,".pic", ORL$picture)
+
+# because of how list.files() works, 
+# the order for subjects and pictures does not work traditionally
+# instead of 1, 2, 3 ..., we get 1, 10, 11, ..., 19, 2, 20, 21
+# we reorder the data frame for convinience
+
+ORL <- ORL %>% arrange(subject, picture)
+```
+
+```{r define plotFace function, class.source='fold-show'}
+plotFace <- function(data, dim, identifiers = NULL, title = NULL) {
+  
+  m0 <- data
+  
+  if (!is.null(identifiers)) {
+  # here GenAI help with defining key
+  key <- Reduce(`&`, lapply(names(identifiers), \(x) {
+    data[[x]] == identifiers[[x]]}))
+  
+  id_cols <- which(names(data) %in% names(identifiers))
+  m0 <- as.numeric(data[key, -id_cols])
+  
+    if (is.null(title)){
+    title = paste(names(identifiers), 
+                  identifiers, 
+                  sep = ": ", 
+                  collapse = "\n")
+    }
+  }
+  
+  m <- matrix(m0,
+              nrow = dim[1],
+              ncol = dim[2])
+  
+  # Plot image
+  image(t(m[nrow(m):1, ]),
+        col = gray.colors(256),
+        axes = FALSE,
+        main = title)
+}
+
+plotORL <- function(s, p){
+  plotFace(ORL,dim_ORL,
+    list(subject = s, picture = p))
+}
+
+plotMacaque <- function(q, s, p) {
+  plotFace(Macaque, dim_Macaque,
+    list(quality = q, subject = s, picture = p))
+}
+```
+
+```{r preview ORL, fig.height=8, fig.width=12, fig.cap = "**Figure 2**. Preview of ORL Faces, each subject once, with random picture selected"}
+old_par <- par(no.readonly = TRUE)
+{
+  par(mfrow=c(4,10),mar=c(0.5,0.1,3,0.1))
+for (i in 1:40) {
+  plotORL(i, sample(10,1))
+}
+par(old_par)
+}
+
+```
+
+## Macaque
+
+To evaluate whether the Eigenface pipeline generalises to non-human primate faces, this project uses the "MacaqueFaces" dataset [@Witham2018], obtained from its public GitHub repository [@MFRepo]. Unlike the baseline ORL dataset, MacaqueFaces contains colour (`.jpg`) images organised into an extra hierarchical level based on image quality.
+
+```{r Mc graph, fig.height=4, fig.width=10, fig.cap="**Figure 3**. Directory structure of the MacaqueFaces dataset.", fig.align='center'}
+grViz("
+digraph Macaque_file_tree {
+  graph [rankdir = TB, fontname = 'Helvetica', nodesep = 0.25, ranksep = 0.5]
+  node [shape = box, style = 'rounded,filled', fontname = 'Helvetica', fontsize = 10, color = '#4A5568']
+  edge [color = '#718096', arrowsize = 0.7]
+
+  root [label = 'MacaqueFaces/', shape = folder, fillcolor = '#EBF8FF']
+
+  q_good [label = 'Good/\\n(n=34, x=50)',       shape = folder, fillcolor = '#E6FFFA']
+  q_rand [label = 'Random/\\n(n=34, x=100)',    shape = folder, fillcolor = '#E6FFFA']
+  q_cont [label = 'Contrast/\\n(n=21, x=10)',   shape = folder, fillcolor = '#E6FFFA']
+  q_expr [label = 'Expression/\\n(n=29, x=10)', shape = folder, fillcolor = '#E6FFFA']
+  q_obsc [label = 'Obscured/\\n(n=34, x=10)',   shape = folder, fillcolor = '#E6FFFA']
+  q_rot  [label = 'Rotated/\\n(n=34, x=10)',    shape = folder, fillcolor = '#E6FFFA']
+
+  s_good [label = '{subject}/', shape = folder, fillcolor = '#FAF5FF']
+  s_rand [label = '{subject}/', shape = folder, fillcolor = '#FAF5FF']
+  s_cont [label = '{subject}/', shape = folder, fillcolor = '#FAF5FF']
+  s_expr [label = '{subject}/', shape = folder, fillcolor = '#FAF5FF']
+  s_obsc [label = '{subject}/', shape = folder, fillcolor = '#FAF5FF']
+  s_rot  [label = '{subject}/', shape = folder, fillcolor = '#FAF5FF']
+
+  i_good [label = '50 .jpg',  fillcolor = '#F7FAFC']
+  i_rand [label = '100 .jpg', fillcolor = '#F7FAFC']
+  i_cont [label = '10 .jpg',  fillcolor = '#F7FAFC']
+  i_expr [label = '10 .jpg',  fillcolor = '#F7FAFC']
+  i_obsc [label = '10 .jpg',  fillcolor = '#F7FAFC']
+  i_rot  [label = '10 .jpg',  fillcolor = '#F7FAFC']
+
+  root -> {q_good q_rand q_cont q_expr q_obsc q_rot}
+
+  q_good -> s_good -> i_good
+  q_rand -> s_rand -> i_rand
+  q_cont -> s_cont -> i_cont
+  q_expr -> s_expr -> i_expr
+  q_obsc -> s_obsc -> i_obsc
+  q_rot  -> s_rot  -> i_rot
+}
+")
+```
+
+
+The dataset provides over 6,000 images across 6 quality categories:
+
+- `"Good"` ($x = 50, n = 34$), 
+- `"Random"` ($x = 100, n = 34$), 
+- `"Contrast"` ($x = 10, n = 21$), 
+- `"Expression"` ($x = 10, n = 29$), 
+- `"Obscured"` ($x = 10, n = 34$),  
+- `"Rotated"` ($x = 10, n = 34$).
+
+In the loading chunk below, each RGB image is converted to greyscale by averaging its three colour channels, flattened into a 1D row vector, and indexed by quality, subject, and sequential picture number to keep the matrix structure consistent with the ORL baseline.
+
+```{r Load Macaque Faces, class.source='fold-show'}
+dir <- "data/Macaque/ModelSet/MacaqueFaces"
+
+path_Macaque <- list.files(path = dir,
+                 pattern = "\\.jpg$",
+                 recursive = TRUE,
+                 full.names = TRUE)
+
+pix_Macaque <- lapply(path_Macaque, \(x) {
+ # we need to adjust it, so we get the images in grey-scale
+  pix <- jpeg::readJPEG(x)
+  grey <- (pix[, , 1] + pix[, , 2] + pix[, , 3])/3
+  as.vector(grey)
+})
+
+dim_Macaque <- dim(jpeg::readJPEG(path_Macaque[1]))[1:2]
+pix_Macaque <- do.call(rbind, pix_Macaque)
+
+
+pathSplit_Macaque <- strsplit(path_Macaque, "/")
+
+Macaque <- data.frame(
+  quality = sapply(pathSplit_Macaque, \(x) x[length(x) - 2]),
+  subject = sapply(pathSplit_Macaque, \(x) x[length(x) - 1]),
+  picture = NA_integer_,
+  pix_Macaque) %>%
+  arrange(quality, subject) %>%
+  group_by(quality, subject) %>%
+  mutate(picture = row_number()) %>% # so we can numbers within quality x subject group
+  ungroup() %>% as.data.frame()
+
+rownames(Macaque) <- paste0(Macaque$quality, ".", Macaque$subject, ".pic",Macaque$picture)
+```
+
+
+```{r preview of Macaque faces, fig.height=7, fig.width=12, fig.cap = "**Figure 4**. Preview of Macaque Faces, quality 'Good', each subject once, with random picture selected"}
+
+{
+  par(mfrow=c(4,10), mar=c(0.1,0.1,5,0.1))
+for (s in unique(Macaque$subject)) {
+  plotMacaque("Good", s, sample(10, 1))
+}
+  par(old_par)
+}
+
+```
+
+# Methodology, Presentation On Baseline ORL Face
+
+The methodology for this project was inspired by the original paper on Eigenfaces [@139758], as well as an introductory video [@eigenYT] on the topic I stumbled upon while doing research. The methods for obtaining Eigenfaces and the resulting face recognition algorithm are presented using the ORL database of faces, preparing a baseline pipeline in R for the subsequent experiments on animal faces.
+
+## Step 1: Split The Data Into Train and Test Sets
+
+As we wish to perform a face recognition task, the data is split into two independent sets:
+
+- 'Train' is a collection of face images used to build the model--the pictures on which the model "learns" the subject.
+- 'Test' is a collection of face images unknown to the model. When presented, the model should "classify" who the subject is.
+
+A 70/30 split is chosen, so 70% of images are categorised into the 'Train' set and 30% are categorised into the 'Test' set.  
+The ORL database of faces includes 40 subjects with 10 pictures each. Splitting the database _globally_ may lead to uneven representation of subjects (e.g., we might include all 10 pictures of one subject and none of another). Since we want the model to _recognise_ all subjects, the 'Train'/'Test' split is created with this in mind.
+
+`ORL` is grouped by subject, and for each subject, 7 random photos are selected for the 'Train' set. This way we get a 70/30 split, with each subject represented equally. The 'Test' set is then created by extracting all rows in `ORL` that are not present in 'Train'.
+
+``` {r ORL train/test split}
+set.seed(seed)
+
+ORL_train <- ORL %>%
+  group_by(subject) %>%
+  slice_sample(n = 7) %>%
+  ungroup() %>%  
+  as.data.frame()
+
+ORL_test <- anti_join(ORL, 
+                      ORL_train,
+                      by = c("subject", 
+                             "picture"))
+
+# matricies for PCA
+ORL_X_train <- as.matrix(ORL_train[,3:length(ORL_train)])
+ORL_X_test  <- as.matrix(ORL_test[,3:length(ORL_test)])
+
+# labels for later identification of the subjects
+ORL_y_train <- ORL_train$subject
+ORL_y_test  <- ORL_test$subject
+```
+
+## Step 2: Perform PCA and Look At Eigenfaces
+
+**PCA: the model building**
+
+In this step we build the model using PCA, extract Eigenfaces, and see the unique "fingerprint" for the subject. 
+
+First, we use R base `prcomp()` to perform PCA, with arguments `center = T` and `scale. = F`. 
+
+- Data needs centring to remove the "MeanFace" from each image, so that PCA captures individual differences and variance from the average face.
+- Scaling is not needed, as the whole dataset consists of pixels sharing the same greyscale range (0–1).
+
+With PCA performed, we can look at what the "MeanFace" looks like.
+``` {r ORL PCA MeanFace, fig.height=5.5, fig.width=4.5, fig.align='center', fig.cap = "**Figure 5**. MeanFace of ORL"}
+
+ORL_pca_Train <- prcomp(ORL_X_train, 
+                        center = T,
+                        scale. = F)
+
+plotFace(ORL_pca_Train$center, dim_ORL, title = "Mean Face of ORL")
+
+```
+
+**Eigenfaces**
+
+Each PC is an Eigenface representing different identifying features of a face.  
+While all Eigenfaces look like some kind of face, they do not represent any specific one, but rather show the 'general idea' of what a face looks like.
+```{r ORL Eigenfaces preview, fig.height=6, fig.width=12, fig.cap = "**Figure 6**. First ten Eigenfaces from ORL"}
+# EigenFaces
+
+par(mfrow=c(2,5),mar=c(0.5,0.1,3,0.1))
+for (pc in colnames(ORL_pca_Train$rotation)[1:10]) {
+  plotFace(ORL_pca_Train$rotation[,pc], dim_ORL, title = paste0("Eigenface ",pc))
+}
+par(old_par)
+
+```
+
+**The "fingerprint"**
+
+We can reconstruct a face image with a selected number of features. The more Eigenfaces we use for reconstruction, the closer we get to recovering the original face.  
+Each face image has its own 'fingerprint' represented by the Eigenface weights used to build the original image.
+
+```{r ORL the fingerprint, fig.height=8, fig.width=12, fig.cap = "**Figure 7**. ORL, Example of reconstructed faces with the 'fingerprint' of that face image"}
+{
+  # layout with GenAI
+layout(matrix(c(1, 2, 3, 4, 5,
+                6, 6, 6, 6, 6), 
+              nrow = 2, byrow = TRUE),
+       heights = c(1, 1))
+
+# reconstructed picture and fingerprint
+ORL_ex <- 10
+
+ORL_exID <- which(ORL_y_train == ORL_ex)[6]
+
+par(mar = c(0.5, 0.5, 3, 0.5))
+bounds <- c(10, 50, 100, 200)
+for (b in bounds) {
+  
+  NumEigen <- b
+  recon <- ORL_pca_Train$x[ORL_exID,1:NumEigen] %*% t(ORL_pca_Train$rotation[,1:NumEigen]) + ORL_pca_Train$center
+  
+  plotFace(recon, dim = dim_ORL, title = paste0("Image reconstructed\nwith ", b, " Eigenfaces"))
+
+}
+
+plotFace(ORL_X_train[ORL_exID,], dim_ORL, title = "Original image")
+
+par(mar = c(4, 4, 3, 1))
+
+ORL_exBp <- barplot(ORL_pca_Train$x[ORL_exID,],
+                    ylim=c(-15,15),
+                    xlab= "Principal Components",
+                    ylab= "The weight of the PC",
+                    main= paste0("The \"fingerprint\" of subject ",ORL_ex, "'s original picture"),
+                    border=colorRampPalette(c("chartreuse3","coral2"))(ncol(ORL_pca_Train$x)),
+                    col=colorRampPalette(c("chartreuse3","coral2"))(ncol(ORL_pca_Train$x)),
+                    space=0,
+                    names.arg="")
+abline(v = ORL_exBp[bounds], 
+       col = "darkred",
+       lty = 3)
+text(x = ORL_exBp[bounds],
+     y = 10,
+     labels = bounds,
+     col = "darkred",
+     pos = 4,
+     cex = 0.8)
+}
+par(old_par)
+```
+
+## Step 3: Set threshold
+
+**Threshold**
+
+To identify a new face image, we must first establish a satisfactory threshold for how many Eigenfaces we want to use.
+For this part, we want the PCs/Eigenfaces to represent 85% of the cumulative variance.
+
+```{r ORL t}
+# choose a threshold
+# first PC, which meets over or equal to 85% of variance explained
+ORL_t85 <- which(summary(ORL_pca_Train)$importance[3,] >= 0.85)[1]
+```
+
+```{r ORL cumsum plot, fig.height=6, fig.width=12, fig.cap="**Figure 8**. ORL: The Cumulative Proportion of Variance, with Threshold Line for the first time 85% Cumulative Proportion of Variance Explained is achieved. Threshold at 60 PCs."}
+plot(summary(ORL_pca_Train)$importance[3,],
+     type = "o",
+     pch = 18,
+     ylim=c(0,1),
+     ylab = "Cumulative Proportion of Variance Explained",
+     xlab = "Number of PC/Eigenfaces",
+     main = "ORL Faces: The Cumulative Proportion of Variance\n with Threshold for 85% (ORL database of Faces)",
+     col = colorRampPalette(c("cyan3","darkblue"))(length(ORL_pca_Train$sdev)))
+abline(v=ORL_t85,
+       col = "#00A0BE",
+       lty = 2)
+text(x = ORL_t85,
+     y = 0.4,
+     labels = paste0("The threshold: \n", ORL_t85, " PCs"),
+     col = "#00A0BE",
+     pos = 4,
+     cex = 0.8)
+text(x = 1,
+     y = 0.18,
+     labels = "1 PC",
+     col = "cyan3",
+     pos = 1,
+     cex = 0.8)
+
+```
+
+## Step 4: Define identification function
+
+The identification algorithm is implemented via the `predictFace` function. The function takes four arguments as input:
+
+- `trainPCA`: PCA model built on the training set
+- `testFaceW`: a selected row of test set weights representing a single image of one subject
+- `t`: the threshold limit specifying how many PCs are used to identify the subject
+- `trainLabs`: labels from the training set
+
+It works as follows: for both `trainPCA` and `testFaceW`, it truncates the weights--the "fingerprint"--with respect to `t`. It then compares "fingerprints" by calculating the Euclidean distance between the test weights and all training weights, selects the "fingerprint" from the training set with the lowest distance to the given test "fingerprint", and returns the identified subject along with the row in the training set closest to the presented test image.
+
+```{r ORL define predictFace, class.source='fold-show'}
+predictFace <- function(trainPCA, testFaceW, t, trainLabs){
+  trainW <- trainPCA$x[ ,1:t, drop=F] # get train weights up to the given PC/threshold
+  testW <- testFaceW[1:t]
+  testWM <- matrix(testW, 
+                  nrow=nrow(trainW), 
+                  ncol=t,
+                  byrow=T) # prepare truncated test weight up to the given threshold
+  dists = sqrt(rowSums((trainW - testWM)^2)) # eculidean distance between train/test weights
+  n <- which.min(dists)
+  list(subject_iden = trainLabs[n], train_row = n)
+}
+```
+
+## Step 5: Present Unknown Test Face Image
+
+**Calculate weights for new face**
+
+We calculate the weights of the new face image in the model vector space to obtain its "fingerprint".  
+Note that the `predict` function is used to compute the new face image's "fingerprint". This means all weights are calculated, rather than only up to the established threshold. That is not an issue here, as the threshold limit is applied inside the `predictFace` function.
+
+```{r ORL weights New Faces}
+ORL_X_testWeights <- predict(ORL_pca_Train, newdata = ORL_X_test)
+```
+
+**Apply `predictFace` function to identify the subject in test image**
+
+```{r ORL apply predictFace}
+ORL_exTestRows <- 46
+ORL_exPred <- as.list(predictFace(ORL_pca_Train, ORL_X_testWeights[ORL_exTestRows,], ORL_t85, ORL_y_train))
+message(paste0("Chosen test row: ", ORL_exTestRows, " | Subject: ", ORL_y_test[ORL_exTestRows]))
+message(paste0("Identified train row: ", ORL_exPred$train_row, " | Subject: ", ORL_exPred$subject_iden))
+```
+
+```{r ORL visual predictFace, fig.height=8, fig.width=12, fig.cap="**Figure 9**. ORL, Visualisation of 'predictFace' function input image and output identification"}
+
+{
+layout(matrix(c(1, 2,
+                3, 4), 
+              nrow = 2, byrow = TRUE),
+         heights = c(2, 1))
+  
+ORL_exTestRows <- 46
+
+ORL_exPred <- as.list(predictFace(ORL_pca_Train, ORL_X_testWeights[ORL_exTestRows,], ORL_t85, ORL_y_train))
+
+par(mar = c(2, 2, 3, 1))
+
+plotFace(ORL_X_test[ORL_exTestRows,], dim_ORL, title = paste0("Test face image (subject = ", ORL_y_test[ORL_exTestRows], ")"))
+plotFace(ORL_X_train[ORL_exPred$train_row,], dim_ORL, title = paste0("Identified subject: ", ORL_exPred$subject_iden))
+
+barplot(ORL_X_testWeights[ORL_exTestRows,1:ORL_t85],
+        ylim=c(-15,15),
+        xlab= "Principal Components",
+        ylab= "The weight of the PC",
+        main= paste0("The \"fingerprint\" of test face image \nbased on top ", ORL_t85, " Eigenfaces"),
+        border=F,
+        col=colorRampPalette(c("chartreuse3","coral2"))(ORL_t85),
+        space=0,
+        names.arg="")
+
+barplot(ORL_pca_Train$x[ORL_exPred$train_row,1:ORL_t85],
+        ylim=c(-15,15),
+        xlab= "Principal Components",
+        ylab= "The weight of the PC",
+        main= paste0("The \"fingerprint\" of identified face image \nbased on top ", ORL_t85, " Eigenfaces"),
+        border=F,
+        col=colorRampPalette(c("chartreuse3","coral2"))(ORL_t85),
+        space=0,
+        names.arg="")
+
+par(old_par)
+}
+```
+
+## Step 6: Assessment
+
+To evaluate the overall accuracy of this method, `predictFace` is applied to every image in the test set using the established 85% variance threshold (`r ORL_t85` Eigenfaces). Accuracy is then calculated as the proportion of test images whose predicted label matches the true subject label, summarised alongside the counts of correct and incorrect identifications in Table 1.
+
+```{r ORL apply to all}
+ORL_predFull <- lapply(seq_len(nrow(ORL_X_testWeights)),function(i) {
+    predictFace(
+      trainPCA = ORL_pca_Train,
+      testFaceW = ORL_X_testWeights[i, ],
+      t = ORL_t85,
+      trainLabs = ORL_y_train)
+  }) %>% bind_rows()
+
+ORL_predFull$subject <- ORL_y_test
+ORL_predFull$test_row <- seq_len(nrow(ORL_predFull))
+
+ORL_accuracy_table <- data.frame(
+  Measure = c("Count of correctly identified subjects",
+              "Count of incorrectly identified subjects",
+              "Accuracy"),
+  Value = c(as.character(sum(ORL_predFull$subject == ORL_predFull$subject_iden)),
+            as.character(sum(ORL_predFull$subject != ORL_predFull$subject_iden)),
+            sprintf("%.3f", mean(ORL_predFull$subject == ORL_predFull$subject_iden))))
+
+kable(ORL_accuracy_table,
+      align = c("l", "r"),
+      col.names = c("", ""),
+      caption = paste0("Table 1. The accuracy of `predictFace` on the ORL test set, with threshold at ", ORL_t85, " Eigenfaces"))
+```
+
+Beyond the single 85% variance threshold, we can assess how the classification method performs across the full range of possible thresholds--from using just 1 Eigenface up to all available principal components. Evaluating accuracy at each threshold shows how quickly identity information is captured by the leading components and whether adding more Eigenfaces continues to improve performance.
+
+```{r ORL predictFace all threshold}
+
+ORL_predAll <- data.frame(Threshold = 1:ncol(ORL_pca_Train$rotation),
+                          Accuracy = rep(NA,ncol(ORL_pca_Train$rotation)))
+
+for (t in ORL_predAll$Threshold) {
+  ORL_temp <- lapply(seq_len(nrow(ORL_X_testWeights)),function(i) {
+      predictFace(
+        trainPCA = ORL_pca_Train,
+        testFaceW = ORL_X_testWeights[i, ],
+        t = t,
+        trainLabs = ORL_y_train)
+    }) %>% bind_rows()
+
+  ORL_temp$subject <- ORL_y_test
+  ORL_predAll[t, "Accuracy"] <-mean(ORL_temp$subject == ORL_temp$subject_iden)
+}
+
+```
+
+```{r ORL plot threshold/accuracy dependence, fig.height=8, fig.width=12, fig.cap="**Figure 10**. ORL, Plot of accuracy of the identification based on the number of Eigenfaces used with reference line for random guessing."}
+
+ORL_FirstMaxPred <-  ORL_predAll[which.max(ORL_predAll$Accuracy),]
+ORL_FirstDropPred <- ORL_predAll[which(
+    ORL_predAll$Accuracy < max(ORL_predAll$Accuracy) &
+    ORL_predAll$Threshold > ORL_predAll$Threshold[which.max(ORL_predAll$Accuracy)])[1],]
+
+plot(ORL_predAll$Threshold, ORL_predAll$Accuracy,
+     type = 'o',
+     pch=20,
+     ylim= c(0,1),
+     col="darkblue",
+     xlab= "The Threshold / Number of Eigenfaces used",
+     ylab= "Accuracy of the classification",
+     main = "Accuracy based on the number of\nEigenfaces used to identify the subject (ORL)")
+abline(v=ORL_FirstDropPred$Threshold,
+       col = "red",
+       lty = 2)
+text(x=ORL_FirstDropPred$Threshold,y=0.96,
+     labels = paste0("Drop in Accuracy! (",ORL_FirstDropPred$Threshold,"PCs)"),
+     col = "red",
+     cex=0.8,
+     pos=4)
+abline(v=ORL_FirstMaxPred$Threshold,
+       col = "green4",
+       lty = 2)
+text(x=ORL_FirstMaxPred$Threshold,y=0.97,
+     labels = paste0("Highest Accuracy Achieved (",ORL_FirstMaxPred$Threshold,"PCs)"),
+     col = "green4",
+     cex=0.8,
+     pos=4)
+abline(h=(1/(length(unique(ORL$subject)))),
+       col = "royalblue",
+       lty=3,)
+text(x=250,y=0.04,
+     labels = "random chance guessing",
+     col="royalblue",
+     cex=0.7,
+     pos=2,)
+
+```
+
+Analysing how accuracy depends on the number of Eigenfaces used in the model, we can see that a maximum accuracy of `r round(ORL_FirstMaxPred$Accuracy,3)` is first achieved with `r ORL_FirstMaxPred$Threshold` Eigenfaces. This result remains stable until `r ORL_FirstDropPred$Threshold` Eigenfaces are used, where accuracy drops to `r round(ORL_FirstDropPred$Accuracy,3)`. Beyond this point, a subject becomes misclassified--likely because principal components start to capture fine-grained noise, lighting, or expression differences rather than identity.
+
+Overall, the baseline ORL pipeline confirms that PCA and Eigenfaces reliably preserve human identity information even with a relatively small subset of components. With the method validated, we now extend the exact same pipeline to the MacaqueFaces dataset to address Q1 and test H1.
+
+# Extension Experiment For Macaque Faces
+
+The revious part introduced the Eigenface method as a face recognition mechanism; now we will test whether it can be extended to animal faces as well. The methodology is (almost) the same as with the ORL database of faces, except this time we use the MacaqueFaces dataset. Since this database is larger and more diverse than the previous one, we take a different approach to creating the training and test sets and computing PCA, with each change explained as it is introduced.
+
+## The Setup (Steps 1–4)
+
+To start, the training and test sets need to be defined. In the case of ORL, where each subject had ten pictures (400 pictures total), we simply performed a 70/30 split of the images. In the case of MacaqueFaces, we are dealing with over six thousand pictures across 34 different subjects.
+
+MacaqueFaces are additionally grouped by the 'quality' of the picture, with the categories `"Good"`, `"Random"`, `"Contrast"`, `"Expression"`, `"Obscured"`, and `"Rotated"`. For this part, we will operate only on `"Good"` and `"Random"`. To mimic a real-world scenario of building a basic face recognition model, the training set will consist solely of prepared `"Good"` pictures, while the test set will comprise `"Random"` pictures obtained in the wild.
+
+```{r Mc train/test spli}
+set.seed(seed)
+
+Mc_train <- Macaque %>%
+  filter(quality == "Good") %>%  as.data.frame()
+
+Mc_test <- Macaque %>%
+  filter(quality == "Random") %>% as.data.frame()
+
+
+Mc_X_train <- as.matrix(Mc_train[,4:length(Mc_train)])
+Mc_X_test <- as.matrix(Mc_test[,4:length(Mc_test)])
+
+Mc_y_train <- Mc_train$subject
+Mc_y_test <- Mc_test$subject
+
+```
+
+
+As the MacaqueFaces training set is roughly six times larger than the ORL database of faces (1,700 training images compared to 280), we do not want to calculate all of the PCs, as it would require a large amount of computational power. The `prcomp` function allows us to restrict the number of computed PCs via the `rank.` argument. To avoid choosing the number of PCs completely arbitrarily, we use the baseline ORL dataset as a reference.
+
+Firstly, the number of components required to explain 85% of the variance in ORL is identified (the already established threshold of `r ORL_t85` PCs). We then calculate the proportion of components relative to the number of training images and apply this proportion to the MacaqueFaces training set:
+
+$$\frac{\text{Number of PCs needed to achieve 85\% threshold in ORL}}{\text{Total number of ORL training images}} \times \text{Total number of MacaqueFaces training images}$$
+
+Note that this approach <ins>does not assume</ins> that the selected number of principal components for the MacaqueFaces dataset will explain 85% of its cumulative variance. The proportion of variance explained by a given number of components depends on the underlying variation within the dataset. Consequently, macaque faces may require either more or fewer components to reach the same 85% threshold than human faces.
+
+Instead, this approach provides a heuristic for selecting the `rank.` parameter, using the ORL dataset as a reference point. It allows us to avoid an entirely arbitrary selection while keeping the computational requirements proportional to the size of the dataset.
+
+PCA is performed using the `prcomp` function with the appropriate value passed to the `rank.` argument.
+
+``` {r Mc PCA,  fig.height=5.5, fig.width=4.5, fig.align='center', fig.cap = "**Figure 11**. MeanFace of Macaque Faces"} 
+Mc_estT85 <- round((ORL_t85/length(ORL_y_train)) * length(Mc_y_train),0)[[1]]
+
+Mc_pca_Train <- prcomp(Mc_X_train, 
+                        center = T,
+                        scale. = F,
+                        rank. = Mc_estT85)
+
+
+plotFace(Mc_pca_Train$center, dim_Macaque, title = "Mean Face of Macaque Faces")
+
+```
+
+```{r Mc Plot Eigenfaces , fig.height=6, fig.width=12, fig.cap = "**Figure 12**. First ten Eigenfaces from Macaque Faces"}
+par(mfrow=c(2,5),mar=c(0.5,0.1,3,0.1))
+for (pc in colnames(Mc_pca_Train$rotation)[1:10]) {
+  plotFace(Mc_pca_Train$rotation[,pc], dim_Macaque, title = paste0("Eigenface ",pc))
+}
+par(old_par)
+
+```
+
+Since we did not compute all of the PCs, `summary(prcomp())` does not return the cumulative proportion of variance. However, we still have access to all of the eigenvalues via the `$sdev` element of the `prcomp` object. We compute the cumulative variance for the first `r Mc_estT85` PCs and choose the threshold where over 85% of the cumulative variance is first explained.
+
+``` {r Mc cumsum variance, fig.height=6, fig.width=12, fig.cap="**Figure 13**. Macaque vs ORL Faces: The Cumulative Proportion of Variance, with Threshold Line for the first time 85% Cumulative Proportion of Variance Explained is achieved. Threshold for Macaque faces at 8 PCs; for ORL faces at 60 PCs"}
+Mc_VarExp <- Mc_pca_Train$sdev^2/sum(Mc_pca_Train$sdev^2)
+Mc_CumSumVarExp <- cumsum(Mc_VarExp)
+
+Mc_t85 <- which(Mc_CumSumVarExp>0.85)[1]
+
+plot(Mc_CumSumVarExp[1:Mc_estT85],
+     type = "n",
+     ylim = c(0, 1),
+     xlim = c(1, Mc_estT85),
+     ylab = "Cumulative Proportion of Variance Explained",
+     xlab = "Number of PC/Eigenfaces",
+     main = paste0("Macaque vs ORL Faces: Cumulative Proportion of Variance\n",
+                   "with Threshold for 85%"))
+lines(summary(ORL_pca_Train)$importance[3,],
+      type = "o",
+      pch = 18,
+      col = adjustcolor(colorRampPalette(c("cyan3", "darkblue"))(Mc_estT85), alpha.f = 0.5),
+      lty = 2)
+lines(Mc_CumSumVarExp[1:Mc_estT85],
+      type = "o",
+      pch = 20,
+      col = colorRampPalette(c("hotpink", "purple4"))(Mc_estT85))
+abline(v=Mc_t85,
+       col = "hotpink",
+       lty = 2)
+text(x = Mc_t85,
+     y = 0.4,
+     labels = paste0("The threshold: \n", Mc_t85, " PCs"),
+     col = "hotpink",
+     pos = 4,
+     cex = 0.8)
+text(x = 1,
+     y = 0.56,
+     labels = "1 PC",
+     col = "hotpink",
+     pos = 1,
+     cex = 0.5)
+text(x = 1,
+     y = 0.18,
+     labels = "1 PC",
+     col = "cyan3",
+     pos = 1,
+     cex = 0.5)
+abline(v=ORL_t85,
+       col = "#00A0BE",
+       lty = 2)
+text(x = ORL_t85,
+     y = 0.4,
+     labels = paste0("The threshold: \n", ORL_t85, " PCs"),
+     col = "#00A0BE",
+     pos = 4,
+     cex = 0.8)
+legend("bottomright",
+       legend = c("Macaque Faces", "ORL Faces"),
+       col = c("hotpink", "#0065AB80"),
+       lty = c(1, 2),
+       pch = c(20,18),
+       cex= 1.2,
+       bty = "n")
+
+```
+
+From the plot, we can see the difference in how much each PC contributes to the variance in MacaqueFaces compared to ORL Faces. We may infer that the heuristic for choosing the value for the `rank.` parameter was off: to explain 85% of the variance in the case of MacaqueFaces, we only need 8 PCs, even though its training set is six times as large as that of ORL Faces.
+
+Figure 13 also gives us insight into the likely performance of Eigenfaces as a face recognition mechanism for macaque faces -- it simply may not achieve results as strong as those seen with human faces. Humans exhibit much larger variance in how we differ from one another: we have a variety of hairstyles, varying face structures, some wear glasses, and some have beards -- macaques, on the other hand, do not. Therefore, our face recognition model may have more trouble distinguishing between two different macaques. Nonetheless, final conclusions should be withheld until `predictFace` is applied in the following sections.
+
+For now, let us preview the reconstructed images using different numbers of Eigenfaces.
+
+``` {r, Mc recon and fingerptint, fig.height=8, fig.width=12, fig.cap = "**Figure 14**. Macaque Faces, Example of reconstructed faces with the 'fingerprint' of that face image" }
+bounds <- c(10, 50, 150, 300)
+{
+layout(matrix(c(1, 2, 3, 4, 5,
+                6, 6, 6, 6, 6), 
+              nrow = 2, byrow = TRUE),
+       heights = c(1, 1))
+
+# reconstructed picture and fingerprint
+
+Mc_ex <- "Venus"
+
+Mc_exID <- which(Mc_y_train == Mc_ex)[3]
+
+par(mar = c(0.5, 0.5, 3, 0.5))
+
+for (b in bounds) {
+  
+  NumEigen <- b
+  recon <- Mc_pca_Train$x[Mc_exID,1:NumEigen] %*% t(Mc_pca_Train$rotation[,1:NumEigen]) + Mc_pca_Train$center
+  
+  plotFace(recon, dim = dim_Macaque, title = paste0("Image reconstructed\nwith ", b, " Eigenfaces"))
+  
+}
+
+plotFace(Mc_X_train[Mc_exID,], dim_Macaque, title = "Original image")
+
+par(mar = c(4, 4, 3, 1))
+
+
+Mc_exBp <- barplot(Mc_pca_Train$x[Mc_exID,],
+                    ylim = c(-10, 10),
+                    xlab= "Principal Components",
+                    ylab= "The weight of the PC",
+                    main= paste0("The \"fingerprint\" of ",Mc_ex, "'s original picture"),
+                    border=colorRampPalette(c("chartreuse3","coral2"))(ncol(Mc_pca_Train$x)),
+                    col=colorRampPalette(c("chartreuse3","coral2"))(ncol(Mc_pca_Train$x)),
+                    space=0,
+                    names.arg="")
+abline(v = Mc_exBp[bounds], 
+       col = "darkred",
+       lty = 3)
+text(x = Mc_exBp[bounds],
+     y = 6,
+     labels = bounds,
+     col = "darkred",
+     pos = 4,
+     cex = 0.8)
+par(old_par)
+}
+
+```
+
+## Face recognition with `predictFace` (Steps 5–6)
+
+With the setup complete, we may now apply the general `predictFace` function defined in the previous chapter, as it works on Eigenfaces in the same way regardless of the target subjects.
+
+```{r Mc testweight and application}
+Mc_X_testWeights <- predict(Mc_pca_Train, newdata = Mc_X_test)
+
+Mc_exTestRows <- 1000
+Mc_exPred <- predictFace(Mc_pca_Train, Mc_X_testWeights[Mc_exTestRows,], Mc_t85, Mc_y_train)
+message(paste0("Chosen test row: ", Mc_exTestRows, " | Subject: ", Mc_y_test[Mc_exTestRows]))
+message(paste0("Identified train row: ", Mc_exPred$train_row, " | Subject: ", Mc_exPred$subject_iden))
+```
+
+```{r, Mc visual predictFace, fig.height=8, fig.width=12, fig.cap="**Figure 15**. Macaque Faces, Visualisation of 'predictFace' function input image and output identification"}
+
+
+{
+  layout(matrix(c(1, 2,
+                  3, 4), 
+                nrow = 2, byrow = TRUE),
+         heights = c(2, 1))
+  
+  Mc_exTestRows <- 1000
+  
+  Mc_exPred <- as.list(predictFace(Mc_pca_Train, Mc_X_testWeights[Mc_exTestRows,], Mc_t85, Mc_y_train))
+  Mc_exPred$train_row <- as.integer(Mc_exPred$train_row)
+  
+  par(mar = c(2, 2, 3, 1))
+  
+  plotFace(Mc_X_test[Mc_exTestRows,], dim_Macaque, title = paste0("Test face image (subject = ", Mc_y_test[Mc_exTestRows], ")"))
+  plotFace(Mc_X_train[Mc_exPred$train_row,], dim_Macaque, title = paste0("Identified subject: ", Mc_exPred$subject_iden))
+  
+  barplot(Mc_X_testWeights[Mc_exTestRows,1:Mc_t85],
+          ylim=c(-15,15),
+          xlab= "Principal Components",
+          ylab= "The weight of the PC",
+          main= paste0("The \"fingerprint\" of test face image \nbased on top ", Mc_t85, " Eigenfaces"),
+          border=F,
+          col=colorRampPalette(c("chartreuse3","coral2"))(Mc_t85),
+          space=0,
+          names.arg="")
+  
+  barplot(Mc_pca_Train$x[Mc_exPred$train_row,1:Mc_t85],
+          ylim=c(-15,15),
+          xlab= "Principal Components",
+          ylab= "The weight of the PC",
+          main= paste0("The \"fingerprint\" of identified face image \nbased on top ", Mc_t85, " Eigenfaces"),
+          border=F,
+          col=colorRampPalette(c("chartreuse3","coral2"))(Mc_t85),
+          space=0,
+          names.arg="")
+  
+  par(old_par)
+}
+
+```
+
+Again, we apply `predictFace` across the entire MacaqueFaces `"Random"` test set using the assigned threshold of `r Mc_t85` Eigenfaces (the point at which over 85% of the cumulative variance is first explained). Accuracy is then calculated as the proportion of test images whose predicted label matches the true subject label, allowing for a direct comparison with the ORL baseline.
+
+```{r Mc full pred}
+
+Mc_predFull <- lapply(seq_len(nrow(Mc_X_testWeights)),function(i) {
+  predictFace(
+    trainPCA = Mc_pca_Train,
+    testFaceW = Mc_X_testWeights[i, ],
+    t = Mc_t85,
+    trainLabs = Mc_y_train)
+  }) %>% bind_rows()
+
+Mc_predFull$subject <- Mc_y_test
+Mc_predFull$test_row <- seq_len(nrow(Mc_predFull))
+
+
+Mc_accuracy_table <- data.frame(
+  Measure = c("Count of correctly identified subjects",
+              "Count of incorrectly identified subjects",
+              "Accuracy"),
+  Value = c(as.character(sum(Mc_predFull$subject == Mc_predFull$subject_iden)),
+            as.character(sum(Mc_predFull$subject != Mc_predFull$subject_iden)),
+            sprintf("%.3f", mean(Mc_predFull$subject == Mc_predFull$subject_iden))))
+
+kable(Mc_accuracy_table,
+      align = c("l", "r"),
+      col.names = c("", ""),
+      caption = paste0("Table 2. The accuracy of `predictFace` on the Macaque Faces test set, with threshold at ", Mc_t85, " Eigenfaces"))
+```
+
+Table 2 reveals that the face recognition algorithm based on Eigenfaces performs worse on macaque faces in comparison to human faces (Table 1), as was hypothesised in the previous section following the analysis of cumulative variance explained by the PCs used.
+
+Furthermore, we compute the `predictFace` accuracy across the full range of the threshold parameter. Since we are working with larger training and test sets and have more PCs, instead of computing every single threshold value, we evaluate the first, the last, and every fifth value in between to provide enough reference points for the graph, just as we did in the baseline section.
+
+```{r Mc full predictFace every 5th threshold}
+
+Mc_predAll <- data.frame(Threshold = 1:ncol(Mc_pca_Train$rotation),
+                          Accuracy = rep(NA,ncol(Mc_pca_Train$rotation)))
+
+for (t in unique(c(1, seq(1, max(Mc_predAll$Threshold), by = 5), max(Mc_predAll$Threshold)))) {
+  Mc_temp <- lapply(seq_len(nrow(Mc_X_testWeights)),function(i) {
+    predictFace(
+      trainPCA = Mc_pca_Train,
+      testFaceW = Mc_X_testWeights[i, ],
+      t = t,
+      trainLabs = Mc_y_train)
+  }) %>% bind_rows()
+  
+  Mc_temp$subject <- Mc_y_test
+  Mc_predAll[t, "Accuracy"] <- mean(Mc_temp$subject == Mc_temp$subject_iden)
+}
+
+Mc_predAll <- Mc_predAll[complete.cases(Mc_predAll),]
+
+Mc_FirstMaxPred <-  Mc_predAll[which.max(Mc_predAll$Accuracy),]
+```
+
+```{r Mc plot full all predictFace, fig.height=8, fig.width=12, fig.cap="**Figure 16**. Macaque Faces, Plot of accuracy of the identification based on the number of Eigenfaces used (capped at 364 PCs)."}
+
+plot(Mc_predAll$Threshold, Mc_predAll$Accuracy,
+     type = 'o',
+     pch=20,
+     col="darkviolet",
+     xlab= "The Threshold / Number of Eigenfaces used",
+     ylab= "Accuracy of the classification",
+     ylim= c(0,1),
+     main = "Accuracy based on the number of\nEigenfaces used to identify the subject (Macaque Faces)")
+abline(v=Mc_FirstMaxPred$Threshold,
+       col = "green4",
+       lty = 2)
+text(x=Mc_FirstMaxPred$Threshold,y=0.97,
+     labels = paste0("Highest Accuracy Achieved\n(",Mc_FirstMaxPred$Threshold,"PCs)"),
+     col = "green4",
+     cex=0.8,
+     pos=4)
+abline(h=(1/(length(unique(Macaque$subject)))),
+       col = "royalblue",
+       lty=3,)
+text(x=250,y=0.047,
+     labels = "random chance guessing",
+     col="royalblue",
+     cex=0.7,
+     pos=2,)
+
+```
+
+The face recognition algorithm in the case of MacaqueFaces achieves a maximum accuracy of ~57%, and stagnates at this point.
+
+With both the baseline ORL and extension MacaqueFaces experiments complete, the following sections summarise the overall results, discuss the limitations of the approach, and present the final conclusions.
+
+# Results
+
+Overall, the experiments provide a clear answer to *Q1* while refuting *H1*.
+
+Although the MacaqueFaces training set was roughly six times larger than the ORL baseline (1,700 vs. 280 images), only `r Mc_t85` principal components were needed to explain over 85% of its cumulative variance. Rather than indicating an easier recognition task, this steeper variance concentration reflects lower visual diversity across individual macaques compared to humans. The Eigenfaces pipeline performed noticeably worse on MacaqueFaces than on the human baseline (see Tables 1 and 2). Even when sweeping across the wider range of computed thresholds, accuracy on the MacaqueFaces `"Random"` test set plateaued at approximately 57%.
+
+> *H1 is rejected*: while the PCA/Eigenfaces framework can technically be applied to macaque faces, it does not achieve accuracy comparable to the human baseline.
+
+# Limitations and Discussion
+
+A natural question regarding the extension experiment is why a stratified split within the `"Good"` subset alone was not used, mirroring the controlled setup of the ORL dataset. Upon closer inspection of both the `"Good"` and `"Random"` subsets, however, neither category strays far from the general image quality of the ORL pictures. Thus, the lower classification accuracy is unlikely to be purely a consequence of the `"Good"` and `"Random"` split. Rather, it appears to stem from the underlying structure of the data: macaque faces exhibit lower visual variance in appearance than human faces. Humans display a wide variety of hairstyles, facial structures, glasses, and facial hair, whereas macaques do not. This also explains why far fewer principal components were needed to capture 85% of the cumulative variance in MacaqueFaces (8 PCs compared to 60 PCs in ORL).
+
+Several additional limitations and methodological considerations are worth noting:
+
+* The constructed algorithm is a closed-set recognition. 
+
+  * The `predictFace` algorithm operates as a closed-set identification system--it assumes every test image is already a valid, aligned face belonging to one of the known subjects in the training set. It cannot detect whether an input image actually contains a face, nor can it reject an unknown individual.
+  
+  
+* Colour indifference in MacaqueFaces
+
+  * Following the standard Eigenfaces pipeline, images were processed in greyscale. For macaques--where structural cues like hairstyles or glasses are absent--retaining colour information could potentially provide additional discriminative signal.
+
+* Simplicity and age of Eigenfaces 
+
+  * Eigenfaces was one of the earliest successful face recognition approaches, introduced in the early 1990s. Modern deep-learning architectures far outperform linear PCA-based methods, especially in more challenging or fine-grained recognition tasks.
+  
+* Uniqueness variety in us humans
+
+  * Animal faces generally share higher structural homogeneity than human faces, effective animal face recognition systems typically need to focus on different, more fine-grained features than those emphasised by global linear projections designed for humans.
+
+# Closing Statement
+
+This project was carried out to evaluate whether a classical PCA-based Eigenfaces pipeline could be extended to macaque faces, with the hypothesis that it would achieve comparable accuracy. While the baseline test confirmed that a compact set of principal components effectively captures human facial identity, extending the same pipeline to the MacaqueFaces dataset led to a significantly lower accuracy that achieved its maximum at roughly 57%. Lower visual variance across individual macaques meant that far fewer components were required to explain 85% of the variance (8 PCs versus 60 in ORL), leaving less discriminative structure to match the subjects.
+
+More broadly, this study highlights both the strength and the core limitation of linear dimensionality reduction methods such as PCA. By compressing high-dimensional image data into a manageable set of orthogonal components, PCA makes computation fast, interpretable, and effective when the dominant axes of variance align well with the underlying classes. However, because it optimises purely for global variance rather than class separation, it struggles when visual differences between subjects are subtle or overshadowed by shared structural features.
+
+Choosing the right dimensionality reduction approach ultimately matters as much as the dataset itself.
+
+
+# Bibliography
